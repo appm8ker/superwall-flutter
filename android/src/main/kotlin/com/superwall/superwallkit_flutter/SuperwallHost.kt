@@ -544,7 +544,10 @@ class SuperwallHost(
                     }
                 }
             ).map { productsById ->
-                ids.mapNotNull { productsById[it]?.pigeonify() }
+                // A Play product reports only its subscription id as `productIdentifier`
+                // (`anual_hp` for `anual_hp:anual-hp:offer`), so hand each product back under
+                // the identifier it was asked for, as iOS does.
+                ids.mapNotNull { id -> productsById[id]?.pigeonify()?.copy(productIdentifier = id) }
             }
             callback(result)
         }
