@@ -94,7 +94,10 @@ import com.superwall.sdk.paywall.presentation.get_presentation_result.getPresent
 import com.superwall.sdk.paywall.presentation.result.PresentationResult
 import com.superwall.superwallkit_flutter.utils.SubscriptionStatusMapper.fromPigeon
 import com.superwall.superwallkit_flutter.utils.SubscriptionStatusMapper.toPigeon
+import android.util.Log
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -105,8 +108,15 @@ class SuperwallHost(
     val binaryMessenger: () -> BinaryMessenger
 ) : PSuperwallHostApi, StreamSubscriptionStatusStreamHandler() {
 
-    private val mainScope = CoroutineScope(Dispatchers.Main)
-    private val ioScope = CoroutineScope(Dispatchers.IO)
+    // A throw inside these coroutines (for example `Superwall.instance` before
+    // `configure`) is not seen by Pigeon, which only catches synchronous throws.
+    // Without a handler it reaches the thread's uncaught handler and kills the
+    // app. Log it instead, and keep one failed call from cancelling the others.
+    private val uncaughtInCoroutine = CoroutineExceptionHandler { _, e ->
+        Log.e("SuperwallHost", "Uncaught error in a Superwall plugin call", e)
+    }
+    private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main + uncaughtInCoroutine)
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + uncaughtInCoroutine)
     private var latestStreamJob: Job? = null
     private val inAppPurchaseQuery = InAppPurchaseQuery(context)
     private val customerInfoStreamHandler = CustomerInfoStreamHandlerImpl()
@@ -443,6 +453,9 @@ class SuperwallHost(
     }
 
     override fun dismiss() {
+        // Nothing can be on screen before `configure`, and `Superwall.instance`
+        // throws then (seen on Android 1.0.36 from a notification tap).
+        if (!Superwall.initialized) return
         ioScope.launch {
             Superwall.instance.dismiss()
         }
