@@ -94,7 +94,12 @@ import com.superwall.sdk.paywall.presentation.get_presentation_result.getPresent
 import com.superwall.sdk.paywall.presentation.result.PresentationResult
 import com.superwall.superwallkit_flutter.utils.SubscriptionStatusMapper.fromPigeon
 import com.superwall.superwallkit_flutter.utils.SubscriptionStatusMapper.toPigeon
+import android.util.Log
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -105,8 +110,17 @@ class SuperwallHost(
     val binaryMessenger: () -> BinaryMessenger
 ) : PSuperwallHostApi, StreamSubscriptionStatusStreamHandler() {
 
-    private val mainScope = CoroutineScope(Dispatchers.Main)
-    private val ioScope = CoroutineScope(Dispatchers.IO)
+    // A throw inside these coroutines (for example `Superwall.instance` before
+    // `configure`) is not seen by Pigeon, which only catches synchronous throws.
+    // Without a handler it reaches the thread's uncaught handler and kills the
+    // app. Calls that answer Dart use `launchReplying`, which answers the error;
+    // this handler is for the rest. Log it instead, and keep one failed call
+    // from cancelling the others.
+    private val uncaughtInCoroutine = CoroutineExceptionHandler { _, e ->
+        Log.e("SuperwallHost", "Uncaught error in a Superwall plugin call", e)
+    }
+    private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main + uncaughtInCoroutine)
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + uncaughtInCoroutine)
     private var latestStreamJob: Job? = null
     private val inAppPurchaseQuery = InAppPurchaseQuery(context)
     private val customerInfoStreamHandler = CustomerInfoStreamHandlerImpl()
@@ -187,7 +201,7 @@ class SuperwallHost(
     }
 
     override fun confirmAllAssignments(callback: (Result<List<PConfirmedAssignment>>) -> Unit) {
-        ioScope.launch {
+        ioScope.launchReplying(callback) { callback ->
             callback(Superwall.instance.confirmAllAssignments().map {
                 it.map {
                     PConfirmedAssignment(it.experimentId, it.variant.let {
@@ -254,7 +268,7 @@ class SuperwallHost(
     }
 
     override fun getDeviceAttributes(callback: (Result<Map<String, Any>>) -> Unit) {
-        ioScope.launch {
+        ioScope.launchReplying(callback) { callback ->
             val unfiltered: Map<String, Any?> = Superwall.instance.deviceAttributes()
             val attributes: Map<String, Any> = unfiltered.filterNot {
                 it.value == null
@@ -387,7 +401,7 @@ class SuperwallHost(
                 )
             )
 
-        ioScope.launch {
+        ioScope.launchReplying(callback) { callback ->
             Superwall.instance.getPresentationResult(placement, params).fold({
                 when (it) {
                     is PresentationResult.PlacementNotFound -> PPlacementNotFoundPresentationResult(
@@ -443,6 +457,9 @@ class SuperwallHost(
     }
 
     override fun dismiss() {
+        // Nothing can be on screen before `configure`, and `Superwall.instance`
+        // throws then (seen on Android 1.0.36 from a notification tap).
+        if (!Superwall.initialized) return
         ioScope.launch {
             Superwall.instance.dismiss()
         }
@@ -489,7 +506,7 @@ class SuperwallHost(
     }
 
     override fun consume(purchaseToken: String, callback: (Result<String>) -> Unit) {
-        ioScope.launch {
+        ioScope.launchReplying(callback) { callback ->
             callback(Superwall.instance.consume(purchaseToken))
         }
     }
@@ -521,11 +538,11 @@ class SuperwallHost(
             callback(Result.success(emptyList()))
             return
         }
-        ioScope.launch {
+        ioScope.launchReplying(callback) { callback ->
             val ids = productIds.distinct()
             if (ids.isEmpty()) {
                 callback(Result.success(emptyList()))
-                return@launch
+                return@launchReplying
             }
             val result = Superwall.instance.getProducts(*ids.toTypedArray()).fold(
                 onSuccess = { Result.success(it) },
@@ -567,7 +584,7 @@ class SuperwallHost(
             callback(Result.success(PPurchaseFailed("Promotional offers are not available on Android")))
             return
         }
-        ioScope.launch {
+        ioScope.launchReplying(callback) { callback ->
             val result = Superwall.instance.purchase(productId).fold(
                 onSuccess = {
                     when (it) {
@@ -606,7 +623,7 @@ class SuperwallHost(
     }
 
     override fun restorePurchases(callback: (Result<PRestorationResult>) -> Unit) {
-        ioScope.launch {
+        ioScope.launchReplying(callback) { callback ->
             val res = Superwall.instance.restorePurchases().map {
                 when (it) {
                     is RestorationResult.Restored -> PRestorationRestored()
@@ -616,6 +633,29 @@ class SuperwallHost(
                 }
             }
             callback(res)
+        }
+    }
+}
+
+/**
+ * Launches [block] for a Pigeon call that answers through [callback]. A throw inside the
+ * coroutine (such as `Superwall.instance` before `configure`) is answered as a failure, so the
+ * Dart future completes instead of waiting forever. [block] gets a callback that answers once.
+ */
+private fun <T> CoroutineScope.launchReplying(
+    callback: (Result<T>) -> Unit,
+    block: suspend CoroutineScope.(callback: (Result<T>) -> Unit) -> Unit,
+) {
+    val replied = AtomicBoolean(false)
+    val replyOnce: (Result<T>) -> Unit = { if (replied.compareAndSet(false, true)) callback(it) }
+    launch {
+        try {
+            block(replyOnce)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Log.e("SuperwallHost", "Superwall plugin call failed", e)
+            replyOnce(Result.failure(e))
         }
     }
 }
